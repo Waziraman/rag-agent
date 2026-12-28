@@ -1,0 +1,13 @@
+from collections.abc import Callable
+from dataclasses import dataclass
+
+
+def ignore(*args) -> None:
+    pass
+
+
+# How the agent tells the outside world what it is doing. The caller decides
+# what to show.
+@dataclass
+class AgentCallbacks:
+    on_token: Callable[[str], None] = ignore  # a piece of the answer's text

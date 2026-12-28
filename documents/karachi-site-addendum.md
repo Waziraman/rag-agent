@@ -5,6 +5,7 @@ version: "2.2"
 effective: 2026-04-01
 owner: Karachi Site Manager
 audience: staff based in Karachi
+site: Karachi
 status: current
 ---
 
