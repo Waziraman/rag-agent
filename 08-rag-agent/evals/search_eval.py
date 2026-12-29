@@ -7,31 +7,32 @@ npm run eval:search
 import json
 from pathlib import Path
 
+from langchain_core.documents import Document
+
 from people import EMPLOYEES
-from rag.database import connect
-from rag.embeddings import embed_questions
-from rag.search import LIMIT, Found, search
+from rag.embeddings import embeddings
+from rag.search import LIMIT, search
 
 DATA = Path(__file__).parent / "data"
-MODES = ("vector", "keyword", "hybrid", "auto")
+MODES = ("vector", "hybrid", "auto")
 
 
 # Where is the right chunk in the list? 1 is the top, None is not there.
-def place(results: list[Found], source: dict) -> int | None:
-    for number, found in enumerate(results, start=1):
-        section = found.heading.split(" > ")[-1]
+def place(results: list[Document], source: dict) -> int | None:
+    for number, chunk in enumerate(results, start=1):
+        section = chunk.metadata["heading"].split(" > ")[-1]
         if (
-            found.file == source["file"]
+            chunk.metadata["file"] == source["file"]
             and section.startswith(source["heading"])
-            and source.get("contains", "") in found.text
+            and source.get("contains", "") in chunk.page_content
         ):
             return number
     return None
 
 
 def main() -> None:
-    # questions.json has ordinary questions, codes.json has "What is HR-13?" for
-    # every code. They're kept apart, because they need different searches.
+    # questions.json has ordinary questions, codes.json has a sentence with
+    # every code in it. They're kept apart, because they need different searches.
     for name in ("questions", "codes"):
         cases = json.loads((DATA / f"{name}.json").read_text())
         compare(name, [case for case in cases if "source" in case])
@@ -39,20 +40,17 @@ def main() -> None:
 
 def compare(name: str, cases: list[dict]) -> None:
     print(f"\n{name}\n")
-    vectors = embed_questions([case["question"] for case in cases])
     places = {mode: [] for mode in MODES}
-
-    with connect() as connection:
-        for case, vector in zip(cases, vectors, strict=True):
+    for case in cases:
+        # Embed each question once, and use the vector for every kind of search.
+        vector = embeddings.embed_query(case["question"])
+        row = []
+        for mode in MODES:
             employee = EMPLOYEES[case["employee"]]
-            row = []
-            for mode in MODES:
-                results = search(
-                    connection, case["question"], employee, mode=mode, vector=vector
-                )
-                places[mode].append(place(results, case["source"]))
-                row.append(str(places[mode][-1] or "-"))
-            print("  ".join(f"{cell:>7}" for cell in row), " ", case["question"][:70])
+            results = search(case["question"], employee, mode=mode, vector=vector)
+            places[mode].append(place(results, case["source"]))
+            row.append(str(places[mode][-1] or "-"))
+        print("  ".join(f"{cell:>7}" for cell in row), " ", case["question"][:70])
 
     print("  ".join(f"{mode:>7}" for mode in MODES), "  (place of the right chunk)\n")
     for mode in MODES:

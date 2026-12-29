@@ -10,3 +10,9 @@ dist
 # Logs and system files
 *.log
 .DS_Store
+
+# What the agent sent to HR while you tried it out
+hr-requests.jsonl
+
+# Embeddings we already paid for, shared by all folders
+.embeddings

@@ -2,19 +2,25 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from google import genai
+from langchain_google_genai import ChatGoogleGenerativeAI
 
 TOP_FOLDER = Path(__file__).parents[2]  # the folder with .env and documents/
 DOCUMENTS = TOP_FOLDER / "documents"
+HR_REQUESTS = Path(__file__).parents[1] / "hr-requests.jsonl"  # what the agent sends to HR
 
 load_dotenv(TOP_FOLDER / ".env")  # puts GEMINI_API_KEY in the environment
 
 DATABASE_URL = os.environ.get(
-    "DATABASE_URL", "postgresql://postgres:postgres@localhost:5433/rag"
+    "DATABASE_URL", "postgresql+psycopg://postgres:postgres@localhost:5433/rag"
 )
 
-# If the model is overloaded, or we hit the free tier's limit of requests per
-# minute, wait 10 seconds, then 20, then 40, then give up.
-client = genai.Client(
-    http_options={"timeout": 30_000, "retry_options": {"attempts": 4, "initial_delay": 10}}
+# The model that writes the answers. If it's overloaded, or we hit the free
+# tier's limit of requests per minute, LangChain waits and tries again.
+model = ChatGoogleGenerativeAI(
+    model="gemini-3.5-flash-lite",
+    # A little thinking: without it, "the documents don't mention shares" often
+    # became "we don't offer shares".
+    thinking_level="medium",
+    timeout=60,
+    max_retries=6,
 )

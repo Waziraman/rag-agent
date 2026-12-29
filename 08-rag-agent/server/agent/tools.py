@@ -1,96 +1,73 @@
-from collections.abc import Callable
+"""What the agent can do. LangChain shows the model each tool's name, its
+description (the text in quotes) and its arguments, but never "runtime"."""
+
+import json
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from langchain.tools import ToolRuntime, tool
+from langgraph.types import interrupt
 
 from people import Employee
-from rag.database import connect
-from rag.search import Found, search
+from rag.search import as_source, search
+from settings import HR_REQUESTS
+
+Site = Literal["Lahore", "Karachi", "Faisalabad", "Islamabad"]
 
 
+# What our own code passes to every tool. The model can't see or change it, so it
+# can't pretend that someone else is asking, whatever the user writes.
 @dataclass(frozen=True)
-class Tool:
-    name: str
-    description: str
-    args: type[BaseModel]
-    execute: Callable[[BaseModel], str]
-
-    # What the model sees: the name, the description and the schema, never the code.
-    def definition(self) -> dict:
-        return {
-            "type": "function",
-            "name": self.name,
-            "description": self.description,
-            "parameters": self.args.model_json_schema(),
-        }
+class Context:
+    employee: Employee
 
 
-class NoArgs(BaseModel):
-    pass
+@tool(response_format="content_and_artifact")
+def search_documents(
+    question: str, runtime: ToolRuntime[Context], site: Site | None = None
+) -> tuple[str, list[dict]]:
+    """Search the company's HR documents: policies, guides, site rules, forms and FAQ.
+    Returns the parts that fit best, with numbers for citing them.
+
+    Args:
+        question: What to look for, as a full question in English. Keep codes like HR-13 in it.
+        site: Only when the question is about a site that isn't the employee's own.
+    """
+    results = search(question, runtime.context.employee, site)
+    # The first part is what the model reads, and the second, the artifact, is for
+    # our own code: the graph numbers the sources before the model sees them.
+    sources = [as_source(chunk) for chunk in results]
+    return f"{len(sources)} results", sources
 
 
-class SearchArgs(BaseModel):
-    question: str = Field(
-        description="What to look for, as a full question in English. Keep codes like HR-13 in it."
-    )
-    site: Literal["Lahore", "Karachi", "Faisalabad", "Islamabad"] | None = Field(
-        default=None,
-        description="Only when the question is about a site that isn't the employee's own",
-    )
+@tool
+def get_my_details(runtime: ToolRuntime[Context]) -> str:
+    """Get the grade, site, job and years of service of the employee who is asking."""
+    return runtime.context.employee.details()
 
 
-# The tools for one employee and one question. The employee is fixed here, in
-# our code. The model can't pass another one, whatever the user writes.
-def make_tools(employee: Employee, on_source: Callable[[int, Found], None]) -> dict[str, Tool]:
-    numbers: dict[int, int] = {}  # chunk id -> its number in the answer
+@tool
+def send_to_hr(question: str, runtime: ToolRuntime[Context]) -> str:
+    """Send a question to the HR Helpdesk, in the employee's name. Only use it when the
+    employee asks for it. They will see the text and must allow it first.
 
-    def search_documents(args: SearchArgs) -> str:
-        with connect() as connection:
-            results = search(connection, args.question, employee, args.site)
-        parts = []
-        for found in results:
-            if found.chunk_id not in numbers:  # the same chunk keeps its number
-                numbers[found.chunk_id] = len(numbers) + 1
-                on_source(numbers[found.chunk_id], found)
-            parts.append(format_source(numbers[found.chunk_id], found))
-        return "\n\n".join(parts) or "Nothing found."
+    Args:
+        question: The question, complete and polite, as the employee would write it.
+    """
+    # The graph stops here and saves everything. It continues when the employee
+    # has answered, and then interrupt() returns that answer.
+    if not interrupt({"question": question}):
+        return "The employee said no. Nothing was sent."
 
-    def get_my_details(args: NoArgs) -> str:
-        return employee.details()
-
-    tools = [
-        Tool(
-            "search_documents",
-            "Search the company's HR documents: policies, guides, site rules, forms and FAQ. "
-            "Returns the parts that fit best, with numbers for citing them.",
-            SearchArgs,
-            search_documents,
-        ),
-        Tool(
-            "get_my_details",
-            "Get the grade, site, job and years of service of the employee who is asking",
-            NoArgs,
-            get_my_details,
-        ),
-    ]
-    return {tool.name: tool for tool in tools}
+    request = {
+        "time": datetime.now().isoformat(timespec="seconds"),
+        "employee": runtime.context.employee.id,
+        "question": question,
+    }
+    with HR_REQUESTS.open("a") as file:
+        file.write(json.dumps(request) + "\n")
+    return "Sent to the HR Helpdesk."
 
 
-def format_source(number: int, found: Found) -> str:
-    site = f' site="{found.site} only"' if found.site else ""
-    return (
-        f'<source number="{number}" document="{found.title}" section="{found.heading}" '
-        f'effective="{found.effective}" status="{found.status}"{site}>\n{found.text}\n</source>'
-    )
-
-
-# Whatever happens, the model gets text back, so it can tell the user.
-def execute_tool(name: str, args: dict, tools: dict[str, Tool]) -> str:
-    tool = tools.get(name)
-    if tool is None:
-        return f"Unknown tool: {name}"
-    try:
-        return tool.execute(tool.args.model_validate(args))
-    except ValidationError as error:
-        return f"Invalid arguments for {name}: {error}"
+TOOLS = [search_documents, get_my_details, send_to_hr]

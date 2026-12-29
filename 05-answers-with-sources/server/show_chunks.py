@@ -1,13 +1,15 @@
-"""Shows how a document is cut:  uv run python server/show_chunks.py leave-policy.md"""
+"""Shows how a file is cut:
+
+uv run python server/show_chunks.py leave-policy-2024.pdf
+"""
 
 import sys
 
 from rag.chunks import make_chunks
-from rag.documents import read_document
+from rag.documents import PolicyLoader
 from settings import DOCUMENTS
 
-document = read_document(DOCUMENTS / sys.argv[1])
-chunks = make_chunks(document)
-print(f"{document.title}, version {document.version}, for: {document.access}")
-for number, chunk in enumerate(chunks, start=1):
-    print(f"\n--- {number} of {len(chunks)}: {chunk.heading} (page {chunk.page})\n{chunk.text}")
+for chunk in make_chunks(PolicyLoader(DOCUMENTS / sys.argv[1]).load()):
+    print("=" * 80)
+    print({name: value for name, value in chunk.metadata.items() if value is not None})
+    print(chunk.page_content)

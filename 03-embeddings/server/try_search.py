@@ -1,36 +1,23 @@
-"""A tiny search by meaning, in plain Python, over three documents.
+"""A tiny search over three documents, in memory. Try it:
 
 uv run python server/try_search.py "Can I keep my unused holidays?"
 """
 
-import math
 import sys
 
+from langchain_core.vectorstores import InMemoryVectorStore
+
 from rag.chunks import make_chunks
-from rag.documents import read_document
-from rag.embeddings import embed_documents, embed_question
+from rag.documents import PolicyLoader
+from rag.embeddings import embeddings
 from settings import DOCUMENTS
 
 FILES = ["leave-policy.md", "remote-working-policy.md", "equipment-policy.md"]
 
+sections = [section for file in FILES for section in PolicyLoader(DOCUMENTS / file).load()]
+chunks = make_chunks(sections)
+store = InMemoryVectorStore(embeddings)
+store.add_documents(chunks)  # embeds every chunk, and keeps the vectors
 
-# 1 means the same direction, so the same meaning. Near 0 means unrelated.
-def cosine_similarity(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    return dot / (math.hypot(*a) * math.hypot(*b))
-
-
-texts = []
-for file in FILES:
-    document = read_document(DOCUMENTS / file)
-    texts += [(document.title, f"{chunk.heading}\n{chunk.text}") for chunk in make_chunks(document)]
-
-vectors = embed_documents(texts)
-question = embed_question(sys.argv[1])
-
-scored = [
-    (cosine_similarity(question, vector), title, text)
-    for (title, text), vector in zip(texts, vectors, strict=True)
-]
-for score, title, text in sorted(scored, reverse=True)[:5]:
-    print(f"{score:.3f}  {title}: {text.splitlines()[0]}")
+for chunk, score in store.similarity_search_with_score(sys.argv[1], k=5):
+    print(f"{score:.3f}  {chunk.metadata['title']}: {chunk.metadata['heading']}")

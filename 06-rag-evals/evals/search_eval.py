@@ -7,18 +7,18 @@ npm run eval:search
 import json
 from pathlib import Path
 
-from rag.database import connect
-from rag.embeddings import embed_questions
-from rag.search import LIMIT, Found, search
+from langchain_core.documents import Document
+
+from rag.search import LIMIT, search
 
 DATA = Path(__file__).parent / "data"
 
 
 # Where is the right chunk in the list? 1 is the top, None is not there.
-def place(results: list[Found], source: dict) -> int | None:
-    for number, found in enumerate(results, start=1):
-        section = found.heading.split(" > ")[-1]
-        if found.file == source["file"] and section.startswith(source["heading"]):
+def place(results: list[Document], source: dict) -> int | None:
+    for number, chunk in enumerate(results, start=1):
+        section = chunk.metadata["heading"].split(" > ")[-1]
+        if chunk.metadata["file"] == source["file"] and section.startswith(source["heading"]):
             return number
     return None
 
@@ -26,14 +26,11 @@ def place(results: list[Found], source: dict) -> int | None:
 def main() -> None:
     cases = json.loads((DATA / "questions.json").read_text())
     cases = [case for case in cases if "source" in case]
-    vectors = embed_questions([case["question"] for case in cases])
 
     places = []
-    with connect() as connection:
-        for case, vector in zip(cases, vectors, strict=True):
-            results = search(connection, case["question"], vector=vector)
-            places.append(place(results, case["source"]))
-            print(f"{places[-1] or '-':>3}  ({case['employee']}) {case['question'][:70]}")
+    for case in cases:
+        places.append(place(search(case["question"]), case["source"]))
+        print(f"{places[-1] or '-':>3}  ({case['employee']}) {case['question'][:70]}")
 
     found = [number for number in places if number]
     hits = len(found) / len(cases)

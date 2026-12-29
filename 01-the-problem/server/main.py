@@ -1,7 +1,6 @@
 import json
-import queue
-import threading
 import traceback
+from collections.abc import Iterator
 from dataclasses import asdict
 from typing import Literal
 
@@ -9,11 +8,12 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from agent.callbacks import AgentCallbacks
-from agent.run import run_agent
+from agent.assistant import answer
 from people import EMPLOYEES
 
 app = FastAPI()
+
+ERROR = "Something went wrong. Look in the server terminal."
 
 
 class HistoryMessage(BaseModel):
@@ -32,45 +32,29 @@ def list_employees() -> list[dict]:
     return [asdict(person) for person in EMPLOYEES.values()]
 
 
-# The page sends a question. We run the agent and stream back what it does, one
-# JSON event per line:
-#   {"type": "token", "text": "..."}                    a piece of the answer
-#   {"type": "error", "error": "..."}                   something went wrong
 @app.post("/api/chat")
 def chat(request: ChatRequest) -> StreamingResponse:
     employee = EMPLOYEES.get(request.employee)
     if employee is None:
         raise HTTPException(404, "Unknown employee")
+    history = [message.model_dump() for message in request.history]
+    return send(answer(request.message, employee, history))
 
-    events = queue.Queue()  # the agent puts events in, the response takes them out
 
-    callbacks = AgentCallbacks(
-        on_token=lambda text: events.put({"type": "token", "text": text}),
-    )
-
-    # The agent runs in its own thread, so we can send events while it works.
-    def work() -> None:
+# Streams the events to the page while they happen, one JSON object per line.
+def send(events: Iterator[dict]) -> StreamingResponse:
+    def lines() -> Iterator[str]:
         try:
-            history = [message.model_dump() for message in request.history]
-            run_agent(request.message, employee, history, callbacks)
+            for event in events:
+                yield json.dumps(event) + "\n"
         except Exception:
             traceback.print_exc()  # the details go to the terminal
-            message = "Something went wrong. Look in the server terminal."
-            events.put({"type": "error", "error": message})
-        finally:
-            events.put(None)  # the end
+            yield json.dumps({"type": "error", "error": ERROR}) + "\n"
 
-    threading.Thread(target=work, daemon=True).start()
-
-    def stream():
-        while (event := events.get()) is not None:
-            yield json.dumps(event) + "\n"
-
-    return StreamingResponse(stream(), media_type="application/x-ndjson")
+    return StreamingResponse(lines(), media_type="application/x-ndjson")
 
 
 # Any error we didn't expect ends up here. The details go to the terminal.
 @app.exception_handler(Exception)
 def unexpected_error(request: Request, error: Exception) -> JSONResponse:
-    message = "Something went wrong. Look in the server terminal."
-    return JSONResponse(status_code=500, content={"error": message})
+    return JSONResponse(status_code=500, content={"error": ERROR})

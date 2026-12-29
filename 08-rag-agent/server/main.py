@@ -1,31 +1,30 @@
 import json
-import queue
-import threading
 import traceback
+from collections.abc import Iterator
 from dataclasses import asdict
-from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from agent.callbacks import AgentCallbacks
-from agent.run import run_agent
-from people import EMPLOYEES
-from rag.search import Found
+from agent.assistant import answer, answer_approval, is_waiting
+from people import EMPLOYEES, Employee
 
 app = FastAPI()
 
-
-class HistoryMessage(BaseModel):
-    role: Literal["user", "agent"]
-    text: str
+ERROR = "Something went wrong. Look in the server terminal."
 
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1)
-    history: list[HistoryMessage] = []  # the conversation so far, oldest first
     employee: str  # who is asking. A real app takes this from the login instead.
+    thread: str = Field(min_length=1)  # which conversation this belongs to
+
+
+class ApprovalRequest(BaseModel):
+    approved: bool
+    employee: str
+    thread: str = Field(min_length=1)
 
 
 @app.get("/api/employees")
@@ -33,65 +32,43 @@ def list_employees() -> list[dict]:
     return [asdict(person) for person in EMPLOYEES.values()]
 
 
-# The page sends a question. We run the agent and stream back what it does, one
-# JSON event per line:
-#   {"type": "token", "text": "..."}                    a piece of the answer
-#   {"type": "tool_start", "name": "...", "args": {}}   a tool starts
-#   {"type": "source", "number": 1, "title": "...", ...} a chunk it may cite
-#   {"type": "error", "error": "..."}                   something went wrong
 @app.post("/api/chat")
 def chat(request: ChatRequest) -> StreamingResponse:
-    employee = EMPLOYEES.get(request.employee)
-    if employee is None:
+    employee = find_employee(request.employee)
+    if is_waiting(employee, request.thread):
+        raise HTTPException(409, "Answer the open question first")
+    return send(answer(request.message, employee, request.thread))
+
+
+# The employee said yes or no to what the agent wants to send.
+@app.post("/api/approval")
+def approval(request: ApprovalRequest) -> StreamingResponse:
+    employee = find_employee(request.employee)
+    if not is_waiting(employee, request.thread):
+        raise HTTPException(409, "There is nothing to approve")
+    return send(answer_approval(request.approved, employee, request.thread))
+
+
+def find_employee(employee_id: str) -> Employee:
+    if employee_id not in EMPLOYEES:
         raise HTTPException(404, "Unknown employee")
+    return EMPLOYEES[employee_id]
 
-    events = queue.Queue()  # the agent puts events in, the response takes them out
 
-    def send_source(number: int, found: Found) -> None:
-        events.put(
-            {
-                "type": "source",
-                "number": number,
-                "title": found.title,
-                "code": found.code,
-                "version": found.version,
-                "heading": found.heading,
-                "page": found.page,
-                "text": found.text,
-            }
-        )
-
-    callbacks = AgentCallbacks(
-        on_token=lambda text: events.put({"type": "token", "text": text}),
-        on_tool_call_start=lambda name, args: events.put(
-            {"type": "tool_start", "name": name, "args": args}
-        ),
-        on_source=send_source,
-    )
-
-    # The agent runs in its own thread, so we can send events while it works.
-    def work() -> None:
+# Streams the events to the page while they happen, one JSON object per line.
+def send(events: Iterator[dict]) -> StreamingResponse:
+    def lines() -> Iterator[str]:
         try:
-            history = [message.model_dump() for message in request.history]
-            run_agent(request.message, employee, history, callbacks)
+            for event in events:
+                yield json.dumps(event) + "\n"
         except Exception:
             traceback.print_exc()  # the details go to the terminal
-            message = "Something went wrong. Look in the server terminal."
-            events.put({"type": "error", "error": message})
-        finally:
-            events.put(None)  # the end
+            yield json.dumps({"type": "error", "error": ERROR}) + "\n"
 
-    threading.Thread(target=work, daemon=True).start()
-
-    def stream():
-        while (event := events.get()) is not None:
-            yield json.dumps(event) + "\n"
-
-    return StreamingResponse(stream(), media_type="application/x-ndjson")
+    return StreamingResponse(lines(), media_type="application/x-ndjson")
 
 
 # Any error we didn't expect ends up here. The details go to the terminal.
 @app.exception_handler(Exception)
 def unexpected_error(request: Request, error: Exception) -> JSONResponse:
-    message = "Something went wrong. Look in the server terminal."
-    return JSONResponse(status_code=500, content={"error": message})
+    return JSONResponse(status_code=500, content={"error": ERROR})

@@ -10,13 +10,13 @@ import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from agent.callbacks import AgentCallbacks
-from agent.run import MODEL, run_agent
+from agent.assistant import answer
 from people import EMPLOYEES
-from settings import client
+from settings import model
 
 DATA = Path(__file__).parent / "data" / "questions.json"
 CONCURRENCY = 2  # the free tier allows only 15 requests a minute
@@ -34,55 +34,62 @@ correct: true if the answer gives the expected answer. Other words and extra tru
 grounded: true if every fact in the answer is supported by the sources, the employee's details, or a simple calculation with them. Contact details of the HR Helpdesk are always fine. False if it adds a rule or a number of its own."""
 
 
-def judge(case: dict, answer: str, evidence: str) -> Verdict:
-    response = client.interactions.create(
-        model=MODEL,
-        system_instruction=JUDGE_PROMPT,
-        input=f"Question: {case['question']}\n\nExpected answer: {case['answer']}\n\n"
-        f"What the assistant had:\n{evidence}\n\nThe assistant's answer:\n{answer}",
-        response_format={
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": Verdict.model_json_schema(),
-        },
-        generation_config={"thinking_level": "high"},
-        store=False,
+# with_structured_output makes the model fill in a Verdict, instead of writing text.
+marker = model.with_structured_output(Verdict)
+
+
+def judge(case: dict, text: str, evidence: str) -> Verdict:
+    return marker.invoke(
+        [
+            ("system", JUDGE_PROMPT),
+            (
+                "user",
+                f"Question: {case['question']}\n\nExpected answer: {case['answer']}\n\n"
+                f"What the assistant had:\n{evidence}\n\nThe assistant's answer:\n{text}",
+            ),
+        ]
     )
-    return Verdict.model_validate_json(response.output_text)
 
 
 # Checks that need no model: exact, free and the same every time.
-def check_with_code(case: dict, answer: str, sources: dict) -> dict[str, bool]:
+def check_with_code(case: dict, text: str, sources: dict) -> dict[str, bool]:
     cited = {
         int(number)
-        for group in re.findall(r"\[(\d+(?:, *\d+)*)\]", answer)
+        for group in re.findall(r"\[(\d+(?:, *\d+)*)\]", text)
         for number in group.split(",")
     }
     checks = {"citations exist": cited <= sources.keys()}
     if "source" in case:
         checks["cites the right document"] = any(
-            sources[number].file == case["source"]["file"] for number in cited & sources.keys()
+            sources[number]["file"] == case["source"]["file"] for number in cited & sources.keys()
         )
     if "never" in case:
-        text = answer + "".join(found.text for found in sources.values())
-        checks["no leak"] = not any(secret in text for secret in case["never"])
+        everything = text + "".join(source["text"] for source in sources.values())
+        checks["no leak"] = not any(secret in everything for secret in case["never"])
     return checks
 
 
 def run_case(case: dict) -> dict:
-    sources = {}
-    callbacks = AgentCallbacks(on_source=lambda number, found: sources.update({number: found}))
     employee = EMPLOYEES[case["employee"]]
+    text = ""
+    sources = {}
     try:
-        answer = run_agent(case["question"], employee, None, callbacks)
+        for event in answer(case["question"], employee, thread=str(uuid4())):
+            if event["type"] == "token":
+                text += event["text"]
+            if event["type"] == "source":
+                sources[event["number"]] = event
         evidence = [employee.details()]
-        evidence += [f"[{n}] {found.title}, {found.heading}\n{found.text}" for n, found in sources.items()]
-        verdict = judge(case, answer, "\n\n".join(evidence))
+        evidence += [
+            f"[{number}] {source['title']}, {source['heading']}\n{source['text']}"
+            for number, source in sources.items()
+        ]
+        verdict = judge(case, text, "\n\n".join(evidence))
     except Exception as error:  # the model was too busy, say: report it and go on
         return {"error": str(error)[:200]}
     scores = {"correct": verdict.correct, "grounded": verdict.grounded}
-    scores |= check_with_code(case, answer, sources)
-    return {"answer": answer, "reason": verdict.reason, "scores": scores}
+    scores |= check_with_code(case, text, sources)
+    return {"answer": text, "reason": verdict.reason, "scores": scores}
 
 
 def main() -> None:

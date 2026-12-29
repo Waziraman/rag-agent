@@ -1,90 +1,44 @@
 """Reads documents/ into the database. Run it again after a file changes.
 
-npm run ingest
+npm run ingest               only what is new or changed
+npm run ingest -- --fresh    everything again, after a change in embeddings.py
 """
 
-import hashlib
+import sys
 from pathlib import Path
 
-from psycopg import Connection
+from langchain_classic.indexes import SQLRecordManager
+from langchain_core.indexing import index
+from sqlalchemy import create_engine, inspect
 
 from rag.chunks import make_chunks
-from rag.database import SCHEMA, connect
-from rag.documents import read_document
-from rag.embeddings import embed_documents
-from settings import DOCUMENTS
-
-# Change this when you change how files are read or cut, so that every file is
-# read again, and not only the ones that changed.
-RECIPE = "1"
+from rag.documents import load_folder
+from rag.store import TABLE, create_table, open_store
+from settings import DATABASE_URL, DOCUMENTS
 
 
-def file_hash(path: Path) -> str:
-    return hashlib.sha256(RECIPE.encode() + path.read_bytes()).hexdigest()
+def ingest(folder: Path = DOCUMENTS, fresh: bool = False) -> dict[str, int]:
+    if not inspect(create_engine(DATABASE_URL)).has_table(TABLE):
+        create_table()
 
+    # Remembers a hash of every chunk we saved. A chunk with the same text and
+    # the same labels isn't embedded again.
+    records = SQLRecordManager(TABLE, db_url=DATABASE_URL)
+    records.create_schema()
 
-def ingest(connection: Connection, folder: Path = DOCUMENTS) -> dict[str, int]:
-    connection.execute(SCHEMA)
-    known = {
-        row["file"]: row["hash"]
-        for row in connection.execute("SELECT file, hash FROM documents")
-    }
-    paths = sorted(path for path in folder.iterdir() if path.suffix in (".md", ".pdf"))
-    counts = {"new or changed": 0, "unchanged": 0, "removed": 0, "chunks added": 0}
-
-    # A file that is gone must not be found any more.
-    for file in known.keys() - {path.name for path in paths}:
-        connection.execute("DELETE FROM documents WHERE file = %s", [file])
-        counts["removed"] += 1
-
-    for path in paths:
-        new_hash = file_hash(path)
-        if known.get(path.name) == new_hash:
-            counts["unchanged"] += 1
-            continue
-        chunks = save(connection, path, new_hash)
-        connection.commit()  # one file at a time, so a failure keeps the rest
-        counts["new or changed"] += 1
-        counts["chunks added"] += chunks
-        print(f"  {path.name}: {chunks} chunks", flush=True)
-    return counts
-
-
-def save(connection: Connection, path: Path, new_hash: str) -> int:
-    document = read_document(path)
-    chunks = make_chunks(document)
-    vectors = embed_documents(
-        [(document.title, f"{chunk.heading}\n{chunk.text}") for chunk in chunks]
+    chunks = make_chunks(load_folder(folder))
+    print(f"{len(chunks)} chunks. The first time takes some minutes.", flush=True)
+    return index(
+        chunks,
+        records,
+        open_store(),
+        batch_size=50,
+        cleanup="full",  # what is no longer in the folder must not be found
+        source_id_key="file",
+        key_encoder="sha256",
+        force_update=fresh,
     )
-
-    # Deleting the document deletes its old chunks too (ON DELETE CASCADE).
-    connection.execute("DELETE FROM documents WHERE file = %s", [document.file])
-    row = connection.execute(
-        """
-        INSERT INTO documents
-            (file, hash, title, code, version, effective, status, access, site)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-        RETURNING id
-        """,
-        [
-            document.file, new_hash, document.title, document.code, document.version,
-            document.effective, document.status, document.access, document.site,
-        ],
-    ).fetchone()
-    with connection.cursor() as cursor:
-        cursor.executemany(
-            """
-            INSERT INTO chunks (document_id, heading, page, text, embedding)
-            VALUES (%s, %s, %s, %s, %s::vector)
-            """,
-            [
-                (row["id"], chunk.heading, chunk.page, chunk.text, vector)
-                for chunk, vector in zip(chunks, vectors, strict=True)
-            ],
-        )
-    return len(chunks)
 
 
 if __name__ == "__main__":
-    with connect() as connection:
-        print(ingest(connection))
+    print(ingest(fresh="--fresh" in sys.argv))

@@ -152,3 +152,24 @@ button:disabled {
   margin: 0.5rem 0 0;
   overflow-y: auto;
 }
+
+.approval {
+  align-self: flex-start;
+  border: 1px solid #b7791f;
+  background: #fff8e6;
+}
+
+.approval p {
+  margin: 0.5rem 0;
+}
+
+.buttons {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.buttons .deny {
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+}

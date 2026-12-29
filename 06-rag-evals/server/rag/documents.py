@@ -1,33 +1,13 @@
-"""Step 1: read a file, and split it into sections with their headings."""
+"""Step 1: read a file into LangChain Documents, one for each section."""
 
 import re
-from dataclasses import dataclass, field
-from datetime import date
+from collections.abc import Iterator
 from pathlib import Path
 
 import pdfplumber
 import yaml
-
-
-@dataclass(frozen=True)
-class Section:
-    heading: str  # with the headings above it: "2. Annual leave > 2.6 Carrying days over"
-    text: str
-    page: int | None = None  # PDFs only
-
-
-@dataclass(frozen=True)
-class Document:
-    file: str
-    title: str
-    code: str
-    version: str
-    effective: date
-    status: str
-    access: str  # who may read it: "everyone", "managers" or "hr"
-    site: str | None  # only for people at this site, or None for all
-    sections: list[Section] = field(default_factory=list)
-
+from langchain_core.document_loaders import BaseLoader
+from langchain_core.documents import Document
 
 # The files say who they're for in words. We need something a filter can use.
 ACCESS = {"managers only": "managers", "hr only": "hr"}
@@ -35,22 +15,37 @@ ACCESS = {"managers only": "managers", "hr only": "hr"}
 HEADING = re.compile(r"^(#{1,3}) (.+)$")
 
 
-def read_document(path: Path) -> Document:
-    if path.suffix == ".pdf":
-        facts, lines = read_pdf(path)
-    else:
-        facts, lines = read_markdown(path)
-    return Document(
-        file=path.name,
-        title=facts["title"],
-        code=facts["id"],
-        version=str(facts["version"]),
-        effective=date.fromisoformat(str(facts["effective"])),
-        status=facts["status"],
-        access=ACCESS.get(facts["audience"], "everyone"),
-        site=facts.get("site"),
-        sections=split_sections(lines),
-    )
+# A loader turns a file into Documents: a text (page_content) with its labels
+# (metadata). LangChain has loaders for many kinds of files. We wrote our own,
+# because these PDFs need care.
+class PolicyLoader(BaseLoader):
+    def __init__(self, path: Path):
+        self.path = path
+
+    def lazy_load(self) -> Iterator[Document]:
+        if self.path.suffix == ".pdf":
+            facts, lines = read_pdf(self.path)
+        else:
+            facts, lines = read_markdown(self.path)
+        labels = {
+            "file": self.path.name,
+            "title": facts["title"],
+            "code": facts["id"],
+            "version": str(facts["version"]),
+            "effective": str(facts["effective"]),
+            "status": facts["status"],
+            "access": ACCESS.get(facts["audience"], "everyone"),  # who may read it
+            "site": facts.get("site"),  # only for people at this site, or None for all
+        }
+        for heading, text, page in split_sections(lines):
+            yield Document(
+                page_content=text, metadata={**labels, "heading": heading, "page": page}
+            )
+
+
+def load_folder(folder: Path) -> list[Document]:
+    paths = sorted(path for path in folder.iterdir() if path.suffix in (".md", ".pdf"))
+    return [section for path in paths for section in PolicyLoader(path).load()]
 
 
 # Markdown: the facts are at the top, between two lines of ---.
@@ -60,7 +55,9 @@ def read_markdown(path: Path) -> tuple[dict, list[tuple[str, None]]]:
 
 
 # Walks through the lines. Each heading ends one section and starts the next.
-def split_sections(lines: list[tuple[str, int | None]]) -> list[Section]:
+# Returns the heading, the text and the page of each. The heading has the ones
+# above it too: "2. Annual leave > 2.6 Carrying days over".
+def split_sections(lines: list[tuple[str, int | None]]) -> list[tuple[str, str, int | None]]:
     sections = []
     trail: dict[int, str] = {}  # the headings we're under, by level
     text: list[str] = []
@@ -70,7 +67,7 @@ def split_sections(lines: list[tuple[str, int | None]]) -> list[Section]:
         body = "\n".join(text).strip()
         if body:
             heading = " > ".join(trail[level] for level in sorted(trail)) or "Introduction"
-            sections.append(Section(heading, body, page))
+            sections.append((heading, body, page))
 
     for line, line_page in lines:
         if match := HEADING.match(line):
