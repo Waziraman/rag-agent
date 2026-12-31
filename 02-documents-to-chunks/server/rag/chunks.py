@@ -19,14 +19,19 @@ splitter = RecursiveCharacterTextSplitter(
 # that is too long is cut into several. Each chunk keeps the section's metadata.
 def make_chunks(sections: list[Document]) -> list[Document]:
     ready = [
-        Document(page_content=cut_long_tables(section.page_content), metadata=section.metadata)
+        Document(
+            page_content=cut_long_tables(section.page_content),
+            metadata=section.metadata,
+        )
         for section in sections
     ]
     chunks = splitter.split_documents(ready)
     # The title and headings go into the text, so the search can find them too.
     for chunk in chunks:
         labels = chunk.metadata
-        chunk.page_content = f"{labels['title']}: {labels['heading']}\n\n{chunk.page_content}"
+        chunk.page_content = (
+            f"{labels['title']}: {labels['heading']}\n\n{chunk.page_content}"
+        )
     return chunks
 
 
